@@ -18,7 +18,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from urllib.parse import urlparse, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Iterable, Optional
 
 import requests
@@ -28,12 +28,17 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 DEFAULT_SOURCES = [
-    "ProxiflyProxiedSession",
     "KuaidailiProxiedSession",
+    "QiyunipProxiedSession",
+    "IP89ProxiedSession",
+    "KxdailiProxiedSession",
+    "JiliuipProxiedSession",
+    "ProxiflyProxiedSession",
     "FreeproxylistProxiedSession",
     "ProxyScrapeProxiedSession",
     "SCDNProxiedSession",
 ]
+PREFERRED_COUNTRY_ORDER = {"CN": 0, "HK": 1, "TW": 2, "MO": 3, "SG": 4, "JP": 5, "KR": 6}
 DEFAULT_TEST_URL = "https://nn.lianjia.com/ershoufang/"
 BLOCKED_URL_MARKERS = ("hip.lianjia.com", "forbidden", "captcha", "verify")
 BLOCKED_BODY_MARKERS = ("访问异常", "hip.lianjia.com/forbidden", "人机验证")
@@ -285,7 +290,7 @@ class ProxyPoolManager:
         anonymities: set[str] | None = None,
         test_url: str = DEFAULT_TEST_URL,
         verify_timeout: float = 5.0,
-        verify_workers: int = 20,
+        verify_workers: int = 50,
         min_pool: int = 10,
         refresh_interval: float = 300.0,
         no_verify: bool = False,
@@ -315,6 +320,7 @@ class ProxyPoolManager:
         self._candidates: queue.Queue[PoolProxy] = queue.Queue()
         self._known: set[str] = set()
         self._bad_until: dict[str, float] = {}
+        self._checked_count: int = 0
         self._stop_event = threading.Event()
         self._last_refresh_at: float = 0.0
         self._worker_thread: threading.Thread | None = None
@@ -358,9 +364,13 @@ class ProxyPoolManager:
 
     def _enqueue_candidates(self, entries: Iterable[PoolProxy]) -> int:
         now = time.monotonic()
+        prioritized = sorted(
+            entries,
+            key=lambda p: (PREFERRED_COUNTRY_ORDER.get(p.country, 99), 0 if p.source != "proxies.json" else 1),
+        )
         added = 0
         with self._lock:
-            for item in entries:
+            for item in prioritized:
                 if item.proxy in self._known:
                     continue
                 if self._bad_until.get(item.proxy, 0.0) > now:
@@ -394,50 +404,66 @@ class ProxyPoolManager:
             self._stop_event.wait(5.0)
 
     def _verify_loop(self) -> None:
+        in_flight: dict[Future, PoolProxy] = {}
         with ThreadPoolExecutor(max_workers=self.verify_workers) as executor:
             while not self._stop_event.is_set():
                 with self._lock:
                     ready_count = len(self._ready)
-                if ready_count >= max(self.min_pool * 3, 30):
-                    self._stop_event.wait(1.0)
-                    continue
+                max_target = max(self.min_pool * 3, 30)
 
-                batch: list[PoolProxy] = []
-                while len(batch) < self.verify_workers:
+                while len(in_flight) < self.verify_workers and (ready_count + len(in_flight)) < max_target * 2:
+                    if ready_count >= max_target:
+                        break
                     try:
-                        batch.append(self._candidates.get_nowait())
+                        item = self._candidates.get_nowait()
                     except queue.Empty:
                         break
+                    if self.no_verify:
+                        with self._ready_cond:
+                            self._ready.append(item)
+                            ready_count = len(self._ready)
+                            self._ready_cond.notify_all()
+                        continue
+                    fut = executor.submit(self.verify_fn, item, self.test_url, self.verify_timeout)
+                    in_flight[fut] = item
 
-                if not batch:
+                if not in_flight:
                     self._stop_event.wait(0.5)
                     continue
 
-                if self.no_verify:
-                    with self._ready_cond:
-                        self._ready.extend(batch)
-                        self._ready_cond.notify_all()
-                    continue
-
-                futures = {
-                    executor.submit(self.verify_fn, item, self.test_url, self.verify_timeout): item
-                    for item in batch
-                }
-                for future, orig in futures.items():
-                    if self._stop_event.is_set():
-                        break
+                done, _ = wait(in_flight.keys(), timeout=0.5, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    orig = in_flight.pop(fut)
                     try:
-                        verified = future.result()
+                        verified = fut.result()
                     except Exception:
                         verified = None
                     with self._ready_cond:
+                        self._checked_count += 1
+                        checked = self._checked_count
                         if verified is not None:
                             self._ready.append(verified)
                             self._ready.sort(key=lambda x: x.latency_ms)
+                            ready_now = len(self._ready)
                             self._ready_cond.notify_all()
+                            logger.info(
+                                "Verified proxy ready: %s (%dms, country=%s, ready=%d)",
+                                verified.proxy,
+                                verified.latency_ms,
+                                verified.country or "-",
+                                ready_now,
+                            )
                         else:
                             self._known.discard(orig.proxy)
                             self._bad_until[orig.proxy] = time.monotonic() + 600.0
+                            ready_now = len(self._ready)
+                        if checked % 100 == 0:
+                            logger.info(
+                                "Verify progress: checked=%d ready=%d remaining_candidates=%d",
+                                checked,
+                                ready_now,
+                                self._candidates.qsize(),
+                            )
 
     def get_proxy(
         self,
@@ -490,6 +516,7 @@ class ProxyPoolManager:
                 "mode": self.mode,
                 "ready_count": len(self._ready),
                 "candidate_count": self._candidates.qsize(),
+                "checked_count": self._checked_count,
                 "bad_cached_count": len(self._bad_until),
                 "test_url": self.test_url,
                 "no_verify": self.no_verify,
@@ -634,8 +661,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--verify-workers",
         type=int,
-        default=20,
-        help="Concurrent verification threads (default: 20)",
+        default=50,
+        help="Concurrent verification threads (default: 50)",
     )
     parser.add_argument(
         "--min-pool",
