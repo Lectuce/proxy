@@ -34,7 +34,9 @@ DEFAULT_SOURCES = [
     "ProxyScrapeProxiedSession",
     "SCDNProxiedSession",
 ]
-DEFAULT_TEST_URL = "https://nn.lianjia.com/robots.txt"
+DEFAULT_TEST_URL = "https://nn.lianjia.com/ershoufang/"
+BLOCKED_URL_MARKERS = ("hip.lianjia.com", "forbidden", "captcha", "verify")
+BLOCKED_BODY_MARKERS = ("访问异常", "hip.lianjia.com/forbidden", "人机验证")
 DEFAULT_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -223,12 +225,20 @@ def scrape_live_proxies(
     return filter_pool_proxies(collected, countries=countries, anonymities=anonymities)
 
 
+def default_must_contain(test_url: str) -> str:
+    lower = (test_url or "").lower()
+    if "lianjia.com/ershoufang" in lower:
+        return "sellListContent"
+    return ""
+
+
 def verify_proxy(
     item: PoolProxy,
     test_url: str,
     timeout: float = 5.0,
+    must_contain: str = "",
 ) -> Optional[PoolProxy]:
-    """Verify that a proxy can reach test_url within timeout."""
+    """Verify that a proxy can reach test_url without hitting anti-bot blocks."""
     start = time.monotonic()
     try:
         resp = requests.get(
@@ -236,9 +246,18 @@ def verify_proxy(
             proxies={"http": item.proxy, "https": item.proxy},
             headers=DEFAULT_HEADERS,
             timeout=timeout,
-            allow_redirects=False,
+            allow_redirects=True,
         )
         if resp.status_code >= 400:
+            return None
+        final_url = (resp.url or "").lower()
+        if any(marker in final_url for marker in BLOCKED_URL_MARKERS):
+            return None
+        body = resp.text or ""
+        lower_body = body.lower()
+        if any(marker in lower_body or marker in body for marker in BLOCKED_BODY_MARKERS):
+            return None
+        if must_contain and must_contain not in body:
             return None
         latency_ms = int((time.monotonic() - start) * 1000)
         return PoolProxy(
@@ -270,6 +289,7 @@ class ProxyPoolManager:
         min_pool: int = 10,
         refresh_interval: float = 300.0,
         no_verify: bool = False,
+        must_contain: str | None = None,
         verify_fn=None,
     ):
         self.mode = mode
@@ -284,7 +304,10 @@ class ProxyPoolManager:
         self.min_pool = min_pool
         self.refresh_interval = refresh_interval
         self.no_verify = no_verify
-        self.verify_fn = verify_fn or verify_proxy
+        self.must_contain = default_must_contain(test_url) if must_contain is None else must_contain
+        self.verify_fn = verify_fn or (
+            lambda item, url, timeout: verify_proxy(item, url, timeout, must_contain=self.must_contain)
+        )
 
         self._lock = threading.Lock()
         self._ready_cond = threading.Condition(self._lock)
@@ -598,6 +621,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Target URL used to verify proxies (default: {DEFAULT_TEST_URL})",
     )
     parser.add_argument(
+        "--must-contain",
+        default=None,
+        help="Optional substring required in verification response body",
+    )
+    parser.add_argument(
         "--verify-timeout",
         type=float,
         default=5.0,
@@ -658,6 +686,7 @@ def main(argv: list[str] | None = None) -> None:
         min_pool=args.min_pool,
         refresh_interval=args.refresh_interval,
         no_verify=args.no_verify,
+        must_contain=args.must_contain,
     )
     pool.start()
     server = create_server(args.host, args.port, pool, wait_timeout=args.wait_timeout)

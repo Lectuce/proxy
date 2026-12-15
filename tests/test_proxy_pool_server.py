@@ -2,14 +2,17 @@ import json
 import tempfile
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.request import urlopen
 
 from scripts.proxy_pool_server import (
+    PoolProxy,
     ProxyPoolManager,
     create_server,
     load_proxies_from_json,
     normalize_proxy_entry,
+    verify_proxy,
 )
 
 
@@ -95,6 +98,36 @@ class ProxyPoolServerTests(unittest.TestCase):
                 pool.stop()
                 server.shutdown()
                 server.server_close()
+
+    def test_verify_proxy_rejects_forbidden_pages(self):
+        class FakeProxyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if "forbidden" in self.path:
+                    body = "<html><body>抱歉，访问异常</body></html>".encode("utf-8")
+                elif "ok" in self.path:
+                    body = b'<html><body><ul class="sellListContent"></ul></body></html>'
+                else:
+                    body = b"<html><body>empty</body></html>"
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), FakeProxyHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            item = PoolProxy(proxy=f"http://127.0.0.1:{port}", scheme="http")
+            self.assertIsNone(verify_proxy(item, f"http://127.0.0.1:{port}/forbidden", timeout=2.0, must_contain="sellListContent"))
+            self.assertIsNone(verify_proxy(item, f"http://127.0.0.1:{port}/empty", timeout=2.0, must_contain="sellListContent"))
+            ok = verify_proxy(item, f"http://127.0.0.1:{port}/ok", timeout=2.0, must_contain="sellListContent")
+            self.assertIsNotNone(ok)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
