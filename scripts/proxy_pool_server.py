@@ -39,8 +39,8 @@ DEFAULT_SOURCES = [
     "SCDNProxiedSession",
 ]
 PREFERRED_COUNTRY_ORDER = {"CN": 0, "HK": 1, "TW": 2, "MO": 3, "SG": 4, "JP": 5, "KR": 6}
-DEFAULT_TEST_URL = "https://nn.lianjia.com/ershoufang/"
-BLOCKED_URL_MARKERS = ("hip.lianjia.com", "forbidden", "captcha", "verify")
+DEFAULT_TEST_URL = "https://nn.lianjia.com/ershoufang/qingxiuqu/"
+BLOCKED_URL_MARKERS = ("hip.lianjia.com", "clogin.lianjia.com", "forbidden", "captcha", "verify", "/login")
 BLOCKED_BODY_MARKERS = ("访问异常", "hip.lianjia.com/forbidden", "人机验证")
 DEFAULT_HEADERS = {
     "User-Agent": (
